@@ -1,5 +1,14 @@
 <?xml version="1.0"?>
 <library path="modbus_ros2_control">
+    <class name="modbus_ros2_control/DH3_7RS485Hardware"
+           type="modbus_ros2_control::DH3_7RS485Hardware"
+           base_class_type="hardware_interface::SystemInterface">
+        <description>
+            DH-Robotics DH-3-7 seven-axis hand, custom RS485 0x69/0x6A protocol.
+            Defaults: 115200 8N1, ID 1, 50 Hz feedback, speed/force 100%.
+            Homes once with 0x2AAA only when initialization is incomplete.
+        </description>
+    </class>
     <class name="modbus_ros2_control/ModbusHardware"
            type="modbus_ros2_control::ModbusHardware"
            base_class_type="hardware_interface::SystemInterface">

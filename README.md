@@ -4,7 +4,7 @@
 
 ## 1. 支持的末端执行器
 
-本包注册 **7 个** `hardware_interface` 插件（见 `modbus_ros2_control.xml`）：
+本包注册 **8 个** `hardware_interface` 插件（见 `modbus_ros2_control.xml`）：
 
 | 插件 | 产品 | 识别 / 配置方式 |
 |------|------|-----------------|
@@ -255,3 +255,44 @@ Inspire 单臂：`inspire_description` + `hand.launch.py`（`hardware:=real`）�
 
 - [ ] **抽取 Inspire 协议公共层** — `InspireHandHardware` 与 `marvin_ros2_control::InspireHandE2`（及 CAN FD 变体）各自实现同一套寄存器协议，未复用 `gripper_hardware_common`。后续抽到 common 供 Marvin / modbus / can 共用。
 - [ ] **RH56F2 限位** — `InspireHandHardware` 关节上限仍写死为 RH56E2；F2 真机需按型号区分或从 URDF 读取。
+
+
+## DH-Robotics DH-3-7
+
+Plugin: `modbus_ros2_control/DH3_7RS485Hardware`. Its dedicated
+`DH3_7SerialClient` implements the hand's custom RS485 protocol (`0x69` read,
+`0x6A` write), rather than standard libmodbus transactions. Each seven-axis
+position/speed/force update is one frame; CRC, total/data lengths, response ID,
+function, parameter count and write ACK are checked. Writes are not retried by
+the transport. Fragmented responses and both observed reply-length conventions
+are supported. Serial access is exclusive and has a whole-transaction deadline.
+
+Defaults: 115200 8N1, ID 1, 20 ms feedback period, **100% speed and 100% target
+force**. Activation checks initialization before issuing at most one
+`0x0100=0x2AAA`; already initialized devices skip homing and in-progress homing
+is monitored without resending. Completion requires `0x0201=0x1555` and all
+seven run states arrived, stable for one second. No enable or second homing
+command is sent. Initial commands are seeded from measured positions.
+
+Use the `dh_description` control Xacro and `dh_3_7.yaml` with
+`basic_joint_controller/hand.launch.py`; see
+[DH-3-7 control and parameters](../../../robot-descriptions-common/gripper/dh_description/README.md#4-dh-3-7-ros-2-control).
+Hardware `tool_velocity` and `tool_torque` parameters use ratios 0.01–1.0 and
+0.2–1.0 respectively, defaulting to 1.0. Both support runtime updates and device
+readback. Position commands and feedback use radians; normalized travel is
+converted using per-axis maximum travel and signed `angle_at_max`.
+Effort feedback is unavailable (`NaN`), not inferred from target force.
+
+The background worker polls positions and checks main fault/initialization in
+one request. Detailed status is read once per second. Controller callbacks do
+not access the serial port. Stale feedback or repeated failed exchanges returns
+a hardware error and prevents new commands; motion-loop recovery never homes
+a hand automatically. A failed write ACK can leave command application
+uncertain; pending position targets may be retried by later worker cycles,
+while homing is never blindly retried.
+
+Protocol and lifecycle tests use pseudo-terminals, not a physical hand:
+
+```bash
+colcon test --packages-select modbus_ros2_control --ctest-args -R '^test_dh_3_7$' --output-on-failure
+```

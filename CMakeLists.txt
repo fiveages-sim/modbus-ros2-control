@@ -14,6 +14,7 @@ set(THIS_PACKAGE_INCLUDE_DEPENDS
         pluginlib
         rclcpp
         rclcpp_lifecycle
+        rcl_interfaces
         gripper_hardware_common
         arms_controller_common
 )
@@ -40,6 +41,7 @@ add_library(
         SHARED
         src/communicator/modbus_rtu_communicator.cpp
         src/communicator/usb_serial_latency.cpp
+        src/communicator/dh_3_7_serial_client.cpp
         src/grippers/modbus_gripper_base.cpp
         src/grippers/changingtek_gripper.cpp
         src/grippers/jodell_gripper.cpp
@@ -50,6 +52,7 @@ add_library(
         src/hands/inspire/inspire_hand_hardware.cpp
         src/hands/theo/theo_hand_modbus_hardware.cpp
         src/hands/xhand1/xhand1_rs485_hardware.cpp
+        src/hands/dh/dh_3_7_rs485_hardware.cpp
         src/sensors/kwr75_serial_client.cpp
         src/sensors/kwr75_force_torque_sensor.cpp
 )
@@ -65,6 +68,7 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
         ${pluginlib_TARGETS}
         ${rclcpp_TARGETS}
         ${rclcpp_lifecycle_TARGETS}
+        ${rcl_interfaces_TARGETS}
         ${geometry_msgs_TARGETS}
         gripper_hardware_common::gripper_hardware_common
         arms_controller_common::arms_controller_common
@@ -90,6 +94,9 @@ install(
 )
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_dh_3_7 test/test_dh_3_7.cpp)
+  target_link_libraries(test_dh_3_7 ${PROJECT_NAME} util)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
 endif()
