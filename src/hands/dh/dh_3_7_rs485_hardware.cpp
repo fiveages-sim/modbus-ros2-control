@@ -88,6 +88,8 @@ hardware_interface::CallbackReturn DH3_7RS485Hardware::on_init(
     }
     efforts_.fill(std::numeric_limits<double>::quiet_NaN());
     tool_parameters();
+    RCLCPP_INFO(logger, "Configured DH-3-7 hardware: port=%s, baudrate=%d, id=%u",
+      port_.c_str(), baudrate_, static_cast<unsigned>(slave_id_));
     return hardware_interface::CallbackReturn::SUCCESS;
   } catch (const std::exception& e) {
     RCLCPP_ERROR(logger, "Configuration failed: %s", e.what());
