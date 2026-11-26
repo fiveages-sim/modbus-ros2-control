@@ -17,7 +17,7 @@
 | **`FreedomRS485Hardware`** | Freedom **V1** / **V2** | `protocol_version:=auto` / `freedomv1` / `freedomv2`（或按关节数推断） |
 | **`XHand1RS485Hardware`** | **XHand1** | URDF 12 关节；专用 RS485（默认 3 Mbps） |
 | **`TheoHandModbusHardware`** | TheoHand **STD16A** | URDF 16 关节；标准 Modbus RTU（默认 115200 8N1） |
-| **`Kwr75ForceTorqueSensor`** | **KWR75** 六轴力传感器 | `type="sensor"`；专用 RS485（默认 2.5 Mbps） |
+| **`Kwr75ForceTorqueSensor`** | **KWR75** 六轴力传感器 | `type="sensor"`；专用 RS485（默认 115200 8N1，可配 460800） |
 
 **Inspire 请使用 `InspireHandHardware`**
 
@@ -131,10 +131,12 @@ modbus_ros2_control/
 ```xml
 <xacro:ft_sensor_systems
   usb_left_ft_port="$(arg usb_left_ft_port)"
-  usb_right_ft_port="$(arg usb_right_ft_port)"/>
+  usb_right_ft_port="$(arg usb_right_ft_port)"
+  usb_ft_baudrate="$(arg usb_ft_baudrate)"/>
 ```
 
-串口可通过 `robot.local.yaml` → `hardware.usb_left_ft_port` 覆盖，或 launch 传 `hardware_usb_left_ft_port:=/dev/ttyUSB1`。
+串口可通过 `robot.local.yaml` → `hardware.usb_left_ft_port` / `hardware.usb_right_ft_port` 覆盖，或 launch 传 `hardware_usb_left_ft_port:=/dev/ttyUSB1`。
+波特率两侧共用：`hardware.usb_ft_baudrate: 460800`，或 launch 传 `hardware_usb_ft_baudrate:=460800`（默认 `115200`）。
 
 插件导出 ros2_control 状态接口（`kwr75_{left|right}_ft/force.x` …），并发布 `WrenchStamped` 到 `/left_arm_external_wrench`、`/right_arm_external_wrench` 供上层控制器订阅。`MarvinHardware` 不订阅这些 topic。串口不可用或读失败时输出全 0。
 
@@ -179,12 +181,18 @@ modbus_ros2_control/
 | | `slave_id` | 左 `2`、右 `1` | 可按设备地址覆盖 |
 | | `read_feedback` | `true` | 读取 `0x0051` 起的 16 个实际位置；关闭后 RViz 显示命令位置 |
 | **Kwr75ForceTorqueSensor** | `serial_port` | `/dev/ttyUSB0` | USB-RS485 转换器 |
-| | `baudrate` | `115200` | 8N1，与坤维 SDK `decodeMode=0` 一致 |
+| | `baudrate` | `115200` | 8N1；可选 `460800`（需传感器及适配器同时支持） |
 | | `command_code` | `72` (`0x48`) | 启动连续采集命令首字节；部分设备为 `0x49` |
 | | `convert_to_si` | `true` | Kg→N，Kg·m→N·m |
 | | `response_timeout_ms` | `50` | 单次读流超时（ms） |
 | | `startup_delay_ms` | `50` | 发送启动命令后等待首帧（ms） |
 | | `warmup_attempts` | `20` | 激活时握手重试次数 |
+
+连续读取失败并停止采集时，日志会区分「串口从未收到字节」「最后一帧后没有新字节」和「收到字节但未形成完整帧」，并附累计接收字节数、完整帧数和当前解析缓存状态。
+
+KWR75 USB 默认 `115200`（28 B 帧 2.43 ms，约 411 Hz）；传感器与 USB-RS485 适配器都支持时
+可在 `robot.local.yaml` 设 `hardware.usb_ft_baudrate: 460800`（0.61 ms/帧，可完整接收 1 kHz 流），
+不需要改代码。不支持的波特率会在打开串口时报错并列出可用值。
 
 所有本包直接管理的 USB-RS485 串口在连接时默认尝试将 `latency_timer` 设置为 **1 ms**，并读回验证。该逻辑共用同一实现，覆盖 Modbus RTU 路径（LinkerHand、Inspire、TheoHand、ChangingTek、Jodell 等）、Freedom、XHand1，以及 KWR75 串口传感器；重新连接时也会执行。
 

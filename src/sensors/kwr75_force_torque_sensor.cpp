@@ -192,8 +192,10 @@ hardware_interface::return_type Kwr75ForceTorqueSensor::read(
 {
   if (zero_mode_ || !client_)
   {
+    // 停读/置零后不再发 wrench 消息：0.0 若持续带新时间戳发出去，上层 ft_active
+    // 恒为 true，zero_cal 会把 0.0 采成基线、force-feedback-lost 保护也不触发。
+    // 停发后由上层 compliance_ft_timeout_sec(0.2 s) 判 stale，力控转 HOLD。
     wrench_state_.fill(0.0);
-    publish_wrench(time);
     return hardware_interface::return_type::OK;
   }
 
@@ -202,17 +204,39 @@ hardware_interface::return_type Kwr75ForceTorqueSensor::read(
   // 同步等待必然超过 500 Hz 的 2 ms 周期预算）。
   if (!client_->read_wrench(wrench_state_, 0))
   {
-    wrench_state_.fill(0.0);
     ++consecutive_read_failures_;
+    // 失败时不清零：read_wrench() 失败不写 wrench_state_，天然保持上一周期输出。
+    // 立刻置 0 会把一次 60 ms 抖动当成真实力阶跃送进导纳环。
     if (consecutive_read_failures_ >= max_read_failures_)
     {
+      const auto diagnostics = client_->receive_diagnostics();
       const std::string sample = client_->last_io_sample_hex();
       std::string reason =
         "KWR75 传感器 '" + sensor_name_ + "' 连续 " + std::to_string(consecutive_read_failures_) +
         " 次读取失败（" + serial_port_ + "），已停止串口读取，力/力矩输出保持为 0";
+      if (diagnostics.bytes_since_last_valid_frame == 0)
+      {
+        reason += diagnostics.total_bytes_received == 0
+          ? "；串口启动以来未收到任何字节"
+          : "；最近一帧完整数据之后未收到新字节";
+      }
+      else
+      {
+        reason += "；收到 " + std::to_string(diagnostics.bytes_since_last_valid_frame) +
+          " 字节但未形成新完整帧（当前解析缓存 " +
+          std::to_string(diagnostics.buffered_bytes) + " 字节）";
+      }
+      reason += "；累计接收 " + std::to_string(diagnostics.total_bytes_received) +
+        " 字节、完整帧 " + std::to_string(client_->frames_received());
+      const auto invalid_frames = client_->invalid_payload_frames();
+      if (invalid_frames > 0)
+      {
+        reason += "；已丢弃无效帧（6 轴全 0）" + std::to_string(invalid_frames) + " 帧（最长连续 " +
+          std::to_string(client_->invalid_payload_run_max()) + " 帧）";
+      }
       if (!sample.empty())
       {
-        reason += "，最近收到: [" + sample + "]";
+        reason += "；最近帧数据样本: [" + sample + "]";
       }
       stop_io_and_zero(reason);
     }
@@ -272,10 +296,21 @@ void Kwr75ForceTorqueSensor::stop_io_and_zero(const std::string& reason)
     if (client_)
     {
       const long age_ms = client_->last_frame_age_ms();
+      const long byte_age_ms = client_->last_byte_age_ms();
       diag = "；最后一帧: " +
         (age_ms < 0 ? std::string("从未收到") : (std::to_string(age_ms) + " ms 前")) +
+        "，最后字节: " +
+        (byte_age_ms < 0 ? std::string("从未收到") : (std::to_string(byte_age_ms) + " ms 前")) +
         "，累计帧数: " + std::to_string(client_->frames_received()) +
         "，reader=" + (client_->reader_running() ? "running" : "stopped");
+      // 区分「线程被饿住」和「上游停流」：前者内核缓冲里还有没人取的字节。
+      const long pending = client_->kernel_buffered_bytes();
+      const long stall_ms = client_->reader_max_stall_ms();
+      diag += "，内核缓冲: " +
+        (pending < 0 ? std::string("n/a") : (std::to_string(pending) + " B")) +
+        "，reader 最大空转: " + std::to_string(stall_ms) + " ms" +
+        (pending > 0 ? "（线程被饿住：数据已到缓冲但未被读取）"
+                     : (stall_ms > 20 ? "（收帧线程停跑）" : "（上游停流）"));
       const std::string& why = client_->reader_stop_reason();
       if (!why.empty())
       {

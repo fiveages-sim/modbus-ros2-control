@@ -19,6 +19,13 @@ public:
   static constexpr std::size_t kAxisCount = 6;
   static constexpr std::size_t kFrameLength = 28;
 
+  struct ReceiveDiagnostics
+  {
+    uint64_t total_bytes_received = 0;
+    uint64_t bytes_since_last_valid_frame = 0;
+    std::size_t buffered_bytes = 0;
+  };
+
   Kwr75SerialClient(
     std::string serial_port,
     int baudrate = 115200,
@@ -36,6 +43,7 @@ public:
   bool warmup();
   /** timeout_ms < 0 用 read_timeout_ms_；=0 表示「立刻取最新缓存帧，不等」。 */
   bool read_wrench(std::array<double, kAxisCount>& wrench_si, int timeout_ms = -1);
+  ReceiveDiagnostics receive_diagnostics() const;
   /** Hex dump of recent serial bytes when warmup/read fails (for diagnostics). */
   std::string last_io_sample_hex() const
   {
@@ -47,7 +55,29 @@ public:
   // ── 失效诊断（只读）────────────────────────────────────────────────────
   /** 距最近一次成功解析帧的毫秒数；从未收到过帧时返回 -1。 */
   long last_frame_age_ms() const;
+  /** 距最近一次从串口读到字节的毫秒数；从未收到过字节时返回 -1。 */
+  long last_byte_age_ms() const;
+  /**
+   * 内核 tty 缓冲里还有多少字节没被 reader 取走（FIONREAD）；<0 = 不可用。
+   * >0 说明数据已经到了内核、但收帧线程没被调度去读 —— 即线程被饿住。
+   */
+  long kernel_buffered_bytes() const;
+  /**
+   * reader 线程循环的最大间隔 [ms]（高水位）。正常 ≈ select 超时 2 ms；
+   * 明显变大说明线程被调度饿住，而不是上游没数据。
+   */
+  long reader_max_stall_ms() const { return reader_max_stall_ms_.load(std::memory_order_relaxed); }
   uint64_t frames_received() const { return frames_received_.load(std::memory_order_relaxed); }
+  /** 因 6 轴全 0（或 NaN/Inf）被丢弃的帧数：上游偶发的无效帧。 */
+  uint64_t invalid_payload_frames() const
+  {
+    return invalid_payload_frames_.load(std::memory_order_relaxed);
+  }
+  /** 历史上最长的连续无效帧数（0 = 从未出现；1 = 全是零星单帧）。 */
+  uint64_t invalid_payload_run_max() const
+  {
+    return invalid_run_max_.load(std::memory_order_relaxed);
+  }
   bool reader_running() const { return reader_running_.load(std::memory_order_relaxed); }
   /** reader 线程最近一次退出的原因（空 = 仍在运行或从未启动）。 */
   std::string reader_stop_reason() const;
@@ -115,6 +145,13 @@ private:
 
   // ── 诊断统计（原子量，reader 线程与 read() 并发访问）──────────────────
   std::atomic<uint64_t> frames_received_ {0};
+  std::atomic<uint64_t> invalid_payload_frames_ {0};
+  std::atomic<uint64_t> invalid_run_max_ {0};
+  std::atomic<long long> last_byte_stamp_ns_ {0};
+  std::atomic<long> reader_max_stall_ms_ {0};
+  std::atomic<uint64_t> total_bytes_received_ {0};
+  std::atomic<uint64_t> bytes_since_last_valid_frame_ {0};
+  std::atomic<std::size_t> buffered_bytes_ {0};
   // reader 线程退出现场（io_mutex_ 保护）
   std::string reader_stop_reason_;  // 空 = 仍在运行或从未启动
 };

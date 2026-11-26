@@ -1,8 +1,14 @@
+// 暴露 termios 的 B460800 等非 POSIX 速率（glibc 用 __USE_MISC 控制）。
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "modbus_ros2_control/sensors/kwr75_serial_client.h"
 #include "modbus_ros2_control/communicator/usb_serial_latency.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iomanip>
 #include <sstream>
@@ -13,6 +19,9 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <termios.h>
 #include <unistd.h>
@@ -32,6 +41,7 @@ long long steady_now_ns()
     std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// 返回 0 = 当前平台不支持该速率（不静默替换成其他值）。
 speed_t baud_to_constant(int baudrate)
 {
   switch (baudrate)
@@ -46,6 +56,10 @@ speed_t baud_to_constant(int baudrate)
       return B57600;
     case 115200:
       return B115200;
+#ifdef B460800
+    case 460800:
+      return B460800;
+#endif
 #ifdef B921600
     case 921600:
       return B921600;
@@ -73,6 +87,25 @@ speed_t baud_to_constant(int baudrate)
     default:
       return 0;
   }
+}
+
+// 本平台实际可用的速率清单，用于错误提示。
+std::string supported_baudrates()
+{
+  std::string result;
+  for (const int baud : {9600, 19200, 38400, 57600, 115200, 460800, 921600})
+  {
+    if (baud_to_constant(baud) == 0)
+    {
+      continue;
+    }
+    if (!result.empty())
+    {
+      result += "/";
+    }
+    result += std::to_string(baud);
+  }
+  return result;
 }
 
 bool frame_matches(
@@ -145,6 +178,11 @@ bool Kwr75SerialClient::connect()
   tcflush(serial_fd_, TCIOFLUSH);
   streaming_started_ = false;
   frames_received_.store(0, std::memory_order_relaxed);
+  total_bytes_received_.store(0, std::memory_order_relaxed);
+  bytes_since_last_valid_frame_.store(0, std::memory_order_relaxed);
+  buffered_bytes_.store(0, std::memory_order_relaxed);
+  last_byte_stamp_ns_.store(0, std::memory_order_relaxed);
+  reader_max_stall_ms_.store(0, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(io_mutex_);
     reader_stop_reason_.clear();
@@ -214,16 +252,55 @@ bool Kwr75SerialClient::start_capture()
 
 void Kwr75SerialClient::reader_loop()
 {
+  // 线程名（comm ≤ 15 字符）：现场用 /proc/<pid>/task/<tid>/comm 就能认出收帧线程，
+  // 便于配合 scripts/thread_stall_monitor.sh 判断它是否被调度饿住。
+  ::pthread_setname_np(::pthread_self(), "kwr75_reader");
+
+  rclcpp::Clock clock(RCL_STEADY_TIME);
+
+  // 收帧线程放 SCHED_FIFO(20)：低于内核 IRQ 线程(50)、高于所有 CFS 线程。
+  // 没有 CAP_SYS_NICE / rtprio 权限时会返回 EPERM，线程保持默认 CFS。
+  {
+    sched_param sp {};
+    sp.sched_priority = 20;
+    // pthread_* 系列直接返回错误码（不设置 errno），必须用返回值。
+    const int rc = ::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+    if (rc != 0)
+    {
+      RCLCPP_WARN(
+        rclcpp::get_logger("modbus_ros2_control.Kwr75SerialClient"),
+        "KWR75 %s reader thread: SCHED_FIFO(20) failed: %s (%d), keep default policy",
+        serial_port_.c_str(), std::strerror(rc), rc);
+    }
+  }
+
+  // 一次性预留「8 帧残留(224 B) + 一次 read 上限(256 B)」的容量：
+  // 每轮结束时 buffer 超过 8 帧就会被清空，所以下一轮进入时 size ≤ 224，
+  // 插入最多 256 B，容量 480 足以保证 insert 永不扩容 —— 稳态下不再触发 malloc。
   std::vector<uint8_t> buffer;
-  buffer.reserve(kFrameLength * 4);
+  buffer.reserve(kFrameLength * 8 + 256);
 
   const int fd = serial_fd_;
   const auto logger = rclcpp::get_logger("modbus_ros2_control.Kwr75SerialClient");
   auto last_bytes_at = std::chrono::steady_clock::now();
+  auto last_loop_at = last_bytes_at;
   std::string exit_reason = "reader loop finished";
+  // 当前连续无效帧数（0 = 帧帧有效）。用来区分「零星全 0」与「成串全 0」。
+  uint64_t invalid_run = 0;
 
   while (reader_running_.load(std::memory_order_relaxed))
   {
+    // 线程空转间隔高水位：正常 ≈ select 超时 2 ms。
+    // 如果它涨到几十 ms，说明本线程被调度饿住，而不是上游没数据。
+    const auto loop_at = std::chrono::steady_clock::now();
+    const long gap_ms = static_cast<long>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(loop_at - last_loop_at).count());
+    if (gap_ms > reader_max_stall_ms_.load(std::memory_order_relaxed))
+    {
+      reader_max_stall_ms_.store(gap_ms, std::memory_order_relaxed);
+    }
+    last_loop_at = loop_at;
+
     fd_set read_set;
     FD_ZERO(&read_set);
     FD_SET(fd, &read_set);
@@ -261,7 +338,14 @@ void Kwr75SerialClient::reader_loop()
     const auto bytes_read = ::read(fd, chunk, sizeof(chunk));
     if (bytes_read < 0)
     {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+      // EAGAIN: select 报可读但 read 拿不到数据（个别 usb-serial 驱动会这样）。
+      // 本线程是 SCHED_FIFO，直接 continue 会忙等占死一个核，必须让出 CPU。
+      if (errno == EAGAIN || errno == EWOULDBLOCK)
+      {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        continue;
+      }
+      if (errno == EINTR)
       {
         continue;
       }
@@ -276,6 +360,11 @@ void Kwr75SerialClient::reader_loop()
     }
 
     last_bytes_at = std::chrono::steady_clock::now();
+    last_byte_stamp_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+    total_bytes_received_.fetch_add(
+      static_cast<uint64_t>(bytes_read), std::memory_order_relaxed);
+    bytes_since_last_valid_frame_.fetch_add(
+      static_cast<uint64_t>(bytes_read), std::memory_order_relaxed);
     buffer.insert(buffer.end(), chunk, chunk + bytes_read);
 
     std::size_t consumed = 0;
@@ -293,6 +382,36 @@ void Kwr75SerialClient::reader_loop()
         buffer.begin() + static_cast<std::ptrdiff_t>(start),
         kFrameLength,
         frame.begin());
+      // 6 轴全 0（或 NaN/Inf）是无效帧：上游实测会偶发输出全 0 载荷。
+      // 发布出去会被上层当成真实力阶跃；而跳变抑制「连续 6 帧就接受」的逃逸
+      // 会在 24 ms 后强制采信，于是变成一进一出两个台阶。这里直接丢弃，
+      // 保留上一帧及其时间戳（超过 stale_timeout_ms_ 自然判 stale）。
+      std::array<float, kAxisCount> payload {};
+      const bool payload_valid = parse_frame(frame, payload, command_code_) &&
+        !std::none_of(
+          payload.begin(), payload.end(),
+          [](float value) { return std::isfinite(value) && value != 0.0f; });
+      if (!payload_valid)
+      {
+        const auto dropped =
+          invalid_payload_frames_.fetch_add(1, std::memory_order_relaxed) + 1;
+        ++invalid_run;
+        if (invalid_run > invalid_run_max_.load(std::memory_order_relaxed))
+        {
+          invalid_run_max_.store(invalid_run, std::memory_order_relaxed);
+        }
+        RCLCPP_WARN_THROTTLE(
+          rclcpp::get_logger("modbus_ros2_control.Kwr75SerialClient"), clock,
+          std::chrono::milliseconds(2000).count(),
+          "KWR75 %s 丢弃无效帧（6 轴全 0 / NaN），累计 %llu 帧，本次连续 %llu 帧，历史最长 %llu 帧",
+          serial_port_.c_str(), static_cast<unsigned long long>(dropped),
+          static_cast<unsigned long long>(invalid_run),
+          static_cast<unsigned long long>(invalid_run_max_.load(std::memory_order_relaxed)));
+        start += kFrameLength;
+        consumed = start;
+        continue;
+      }
+      invalid_run = 0;
       const long long now_ns = steady_now_ns();
       latest_frame_.publish(frame, now_ns);
       frames_received_.fetch_add(1, std::memory_order_relaxed);
@@ -303,6 +422,8 @@ void Kwr75SerialClient::reader_loop()
     if (consumed > 0)
     {
       buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(consumed));
+      bytes_since_last_valid_frame_.store(
+        static_cast<uint64_t>(buffer.size()), std::memory_order_relaxed);
     }
     if (buffer.size() > kFrameLength * 8)
     {
@@ -310,6 +431,7 @@ void Kwr75SerialClient::reader_loop()
       record_io_sample(buffer);
       buffer.clear();
     }
+    buffered_bytes_.store(buffer.size(), std::memory_order_relaxed);
   }
 
   const long exit_idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -450,6 +572,30 @@ long Kwr75SerialClient::last_frame_age_ms() const
   return static_cast<long>((steady_now_ns() - stamp) / 1000000LL);
 }
 
+long Kwr75SerialClient::last_byte_age_ms() const
+{
+  const long long stamp = last_byte_stamp_ns_.load(std::memory_order_relaxed);
+  if (stamp <= 0)
+  {
+    return -1;
+  }
+  return static_cast<long>((steady_now_ns() - stamp) / 1000000LL);
+}
+
+long Kwr75SerialClient::kernel_buffered_bytes() const
+{
+  if (serial_fd_ < 0)
+  {
+    return -1;
+  }
+  int pending = 0;
+  if (::ioctl(serial_fd_, FIONREAD, &pending) != 0)
+  {
+    return -1;
+  }
+  return static_cast<long>(pending);
+}
+
 std::string Kwr75SerialClient::reader_stop_reason() const
 {
   std::lock_guard<std::mutex> lock(io_mutex_);
@@ -549,6 +695,14 @@ bool Kwr75SerialClient::read_wrench(std::array<double, kAxisCount>& wrench_si, i
   return true;
 }
 
+Kwr75SerialClient::ReceiveDiagnostics Kwr75SerialClient::receive_diagnostics() const
+{
+  return {
+    total_bytes_received_.load(std::memory_order_relaxed),
+    bytes_since_last_valid_frame_.load(std::memory_order_relaxed),
+    buffered_bytes_.load(std::memory_order_relaxed)};
+}
+
 bool Kwr75SerialClient::configure_serial()
 {
   termios options {};
@@ -561,6 +715,10 @@ bool Kwr75SerialClient::configure_serial()
   const auto baud = baud_to_constant(baudrate_);
   if (baud == 0)
   {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("modbus_ros2_control.Kwr75SerialClient"),
+      "KWR75 %s: unsupported baudrate %d (supported: %s)",
+      serial_port_.c_str(), baudrate_, supported_baudrates().c_str());
     return false;
   }
 
@@ -574,7 +732,17 @@ bool Kwr75SerialClient::configure_serial()
   options.c_cflag |= CS8;
   options.c_cc[VMIN] = 0;
   options.c_cc[VTIME] = 0;
-  return tcsetattr(serial_fd_, TCSANOW, &options) == 0;
+
+  if (tcsetattr(serial_fd_, TCSANOW, &options) != 0)
+  {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("modbus_ros2_control.Kwr75SerialClient"),
+      "KWR75 %s: failed to apply %d 8N1: %s",
+      serial_port_.c_str(), baudrate_, std::strerror(errno));
+    return false;
+  }
+
+  return true;
 }
 
 bool Kwr75SerialClient::send_start_command()
