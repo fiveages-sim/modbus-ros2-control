@@ -42,7 +42,8 @@ namespace modbus_ros2_control
         }
         for (const auto& joint_name : hand_joints)
         {
-            std::cout << "Detected hand joint: %s" << joint_name << std::endl;
+            RCLCPP_DEBUG(rclcpp::get_logger("modbus_ros2_control"),
+                         "Detected hand joint: %s", joint_name.c_str());
         }
         // 如果找到的关节数量正好是7个（O7）或6个（O6），返回它们
         if (hand_joints.size() == 7 || hand_joints.size() == 6)
